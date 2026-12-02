@@ -2,11 +2,13 @@
 
 A Java 17 and Spring Boot REST API for managing insurance customers, policies, and claims. This README has two purposes: a chronological build journal to help me remember what I did, and a concise interview summary of the work.
 
-## Project status — November 28, 2026
+## Project status — December 2, 2026
 
-**Phase 1: Core application — complete**  
-**Phase 2: Amazon RDS integration — complete**  
-**Phase 3: Amazon S3 claim documents — complete**
+- **Phase 1: Core application — complete**
+- **Phase 2: Amazon RDS integration — complete**
+- **Phase 3: Amazon S3 claim documents — complete**
+- **Phase 4: EC2 deployment — complete**
+- **Phase 5: Application Load Balancer — complete**
 
 ## Part 1: Personal build journal
 
@@ -159,9 +161,146 @@ The CLI identity output identified an IAM **user**, so the shown run used that u
 
 **Credential safety:** Never commit AWS access keys or database passwords. The IAM access-key values were pasted into the conversation, so treat them as exposed: deactivate/delete that access key, create a replacement, update the local credentials file, and check that no credentials are staged or committed. For AWS deployment, prefer an EC2 instance role or another short-lived role-based identity rather than long-lived IAM user keys.
 
-### Further AWS deployment and operations (planned)
+### Phase 4 — Deploy the application to Amazon EC2 (complete)
 
-EC2, an Application Load Balancer (ALB), Lambda, and CloudWatch are part of the broader project goal. Their integration/deployment is not recorded as completed yet. Add a dated build-journal step and the actual verification result for each service when work begins and succeeds.
+#### Target architecture
+
+```text
+Postman on Windows --HTTP :8080--> EC2 (Amazon Linux 2023, Spring Boot, IAM instance role)
+                                         |-- MySQL :3306 --> RDS
+                                         `-- HTTPS --------> S3
+```
+
+The application runs on EC2. Its attached IAM role supplies temporary AWS credentials to the AWS SDK for S3; JDBC connects to RDS separately. RDS access is controlled by VPC networking and database credentials, not by attaching `AmazonRDSFullAccess` to the EC2 role.
+
+#### Step 1 — Configure the EC2 role and security groups
+
+**What I did:** Created an IAM role trusted by the EC2 service and attached it to the instance. The AWS SDK v2 `DefaultCredentialsProvider` obtains temporary instance-role credentials from EC2 instance metadata (IMDS); no static AWS access keys are needed on the instance.
+
+**Least-privilege guidance:** Grant only the S3 actions the application needs, scoped to this bucket's objects (for example `s3:PutObject`, `s3:GetObject`, and `s3:DeleteObject` on `arn:aws:s3:::<bucket-name>/*`). Normal JDBC access to RDS does not require `AmazonRDSFullAccess`; use database credentials unless RDS IAM database authentication is explicitly configured.
+
+**Security groups:**
+
+| Security group | Inbound rule | Source |
+|---|---|---|
+| EC2 | SSH TCP `22` | My IP only |
+| EC2 | Application TCP `8080` | My IP for testing; use an ALB or a deliberately public rule for broader access |
+| RDS | MySQL TCP `3306` | EC2 security group ID (`sg-...`) |
+
+Keep RDS private when possible. The RDS rule should reference the EC2 security group, not a changing home IP. Keep S3 Block Public Access enabled; S3 does not use security groups.
+
+#### Step 2 — Build and copy the executable JAR from Windows
+
+Build from the repository root, then copy the JAR and connect from PowerShell. Update the key and EC2 address placeholders for the deployment:
+
+```powershell
+.\mvnw.cmd clean package
+
+# Restrict access to the private key on Windows.
+icacls ".\insurance-claims-aflac.pem" /inheritance:r
+icacls ".\insurance-claims-aflac.pem" /grant:r "$($env:USERNAME):(R)"
+
+scp -i ".\insurance-claims-aflac.pem" `
+  ".\target\Java_Aws_Aflac_Application-0.0.1-SNAPSHOT.jar" `
+  ec2-user@<EC2-PUBLIC-IP>:~/
+
+ssh -i ".\insurance-claims-aflac.pem" ec2-user@<EC2-PUBLIC-IP>
+```
+
+#### Step 3 — Run the JAR on Amazon Linux 2023
+
+Install Java 17 if needed and check the runtime:
+
+```bash
+sudo dnf install -y java-17-amazon-corretto
+java -version
+ls -lh ~/Java_Aws_Aflac_Application-0.0.1-SNAPSHOT.jar
+```
+
+Select the `rds` Spring profile and supply the JDBC settings at runtime. Before packaging, remove literal database credentials from `application-rds.properties`—that file is bundled into the JAR. Use environment-variable placeholders or a secret manager; runtime overrides do not remove secrets already packaged:
+
+```bash
+export SPRING_PROFILES_ACTIVE=rds
+export SPRING_DATASOURCE_URL='jdbc:mysql://<RDS-ENDPOINT>:3306/insurance_claims_db'
+export SPRING_DATASOURCE_USERNAME='<RDS-USERNAME>'
+read -rsp 'RDS password: ' SPRING_DATASOURCE_PASSWORD; echo
+export SPRING_DATASOURCE_PASSWORD
+```
+
+Run in the foreground while debugging:
+
+```bash
+java -jar ~/Java_Aws_Aflac_Application-0.0.1-SNAPSHOT.jar
+```
+
+For a basic detached learning run, log output to a file:
+
+```bash
+nohup java -jar ~/Java_Aws_Aflac_Application-0.0.1-SNAPSHOT.jar > ~/app.log 2>&1 &
+tail -f ~/app.log
+```
+
+For a durable production service, use a managed process such as `systemd` and centralize logs/monitoring rather than relying on `nohup`.
+
+#### Step 4 — Verify through Postman
+
+With the EC2 security group allowing the client, call the public IPv4 address or the exact public DNS name shown in the EC2 console:
+
+```text
+http://<EC2-PUBLIC-IP>:8080/customers
+http://<EC2-PUBLIC-DNS>:8080/customers
+```
+
+Use the project's documented API routes for other requests, including the claim-document endpoints. Use `http://` only when TLS has not been configured; use HTTPS through an ALB or another TLS endpoint when available.
+
+**Result:** Verified the Postman → EC2 Spring Boot API → RDS and S3 flow. RDS accepts database traffic from the EC2 security group; the application role authorizes S3 object operations.
+
+#### Phase 4 — Interview revision
+
+| Topic | Concise answer |
+|---|---|
+| S3 authentication on EC2 | I attached an IAM instance role. AWS SDK v2's `DefaultCredentialsProvider` retrieves rotating temporary credentials from EC2 instance metadata, so I don't keep long-lived AWS keys on the instance. |
+| RDS network security | I kept RDS private and allowed MySQL port `3306` from the EC2 security group only. This avoids allowing database traffic from arbitrary public IPs. |
+| EC2 public endpoint | I used the EC2 public IPv4 address or the exact public DNS name from the console for Postman. The address can change after Stop/Start; an Elastic IP or load balancer provides a more stable endpoint. |
+| Keeping the app running | I used `nohup` with redirected output for a basic test deployment; for production I would use `systemd` or a managed deployment platform and centralized logging. |
+
+**Operational reminders:** EC2 public IPv4/DNS can change after Stop/Start unless an Elastic IP is assigned. The ALB provides the public endpoint; keep EC2 port `8080` restricted to the ALB security group and RDS port `3306` restricted to the EC2 security group. Use Secrets Manager or another protected runtime configuration for database credentials.
+
+### Phase 5 — Add an Application Load Balancer (complete)
+
+#### What I configured and why
+
+1. **Security-group chaining:** `aflac-alb-sg` allows inbound HTTP on port `80` from the internet. `aflac-ec2-sg` allows application traffic on `8080` only from `aflac-alb-sg`; `aflac-rds-sg` allows MySQL on `3306` only from `aflac-ec2-sg`. This prevents clients from bypassing the load balancer to reach the application port directly and avoids depending on my changing home IPv4 address. Security groups are stateful, so response traffic for permitted connections is automatically allowed.
+2. **Target group:** Created `aflac-app-tg` for the EC2 application on port `8080`, with an HTTP health check to `/customers/1` (a route that returns `200 OK`). The target group registers the backend and reports whether it is healthy enough to receive traffic.
+3. **Load balancer and listener:** Created the internet-facing Application Load Balancer `aflac-claims-alb`, enabled in at least two Availability Zones, attached `aflac-alb-sg`, and configured an HTTP port `80` listener to forward requests to `aflac-app-tg`.
+4. **Postman verification:** Called `http://aflac-claims-alb-1303546647.ap-south-1.elb.amazonaws.com/customers/1`. HTTP uses port `80` by default, so no port is needed in the URL.
+
+#### Request flow
+
+```text
+Postman --HTTP :80--> ALB listener --forward--> aflac-app-tg
+                                              --private VPC connection :8080-->
+EC2 / Spring Boot --> CustomerController --> service/JPA --> RDS MySQL :3306
+Postman <-- JSON response <-- ALB <-- EC2
+
+Claim-document operations also use the EC2 instance role to access S3 over HTTPS.
+```
+
+The ALB DNS name is the client-facing entry point; it resolves to ALB addresses, which AWS can change. The ALB accepts the client connection on port `80` and opens a separate backend connection to the EC2 private IP on port `8080`. Spring Boot/Tomcat routes the request to the controller, and the application accesses RDS through the EC2-to-RDS security-group rule. The response follows the established connections back through the ALB.
+
+#### Issues I resolved
+
+| Symptom | Cause | Resolution |
+|---|---|---|
+| Target showed `Unused` | The EC2 instance was in `ap-south-1b`, which was not enabled in the ALB network mapping. | Enabled the required Availability Zone on the ALB (with the second AZ required for an ALB). |
+| Target showed `Unhealthy` | The application was stopped after an EC2 stop/start, and the configured health-check URL was misspelled or unavailable. | Restarted the JAR and used the working `GET /customers/1` route for the health check. |
+| Rules depended on my public IPv4 | Backend security-group rules referenced my changing client IP instead of the upstream tier. | Referenced the ALB security group on EC2 port `8080` and the EC2 security group on RDS port `3306`. |
+
+**Result:** The target became healthy and I verified the API through the ALB DNS endpoint in Postman. This gives clients one stable DNS entry point and keeps backend ports restricted; it does not give the current single-EC2 setup instance-level redundancy.
+
+#### Horizontal scaling and failover — interview concepts
+
+These are the next-step design, not resources I created in this phase. For horizontal scaling, I could make a golden AMI with the runtime and application setup, then use a Launch Template and Auto Scaling Group to launch instances across Availability Zones and register them with the target group. Since application data is in RDS and claim files are in S3, EC2 instances can remain stateless; credentials should still be supplied securely at runtime. For failover, the ALB periodically health-checks each target and stops routing new requests to targets that fail the configured unhealthy threshold. It resumes routing after a target passes its healthy threshold. This protects traffic only when another healthy target exists; an Auto Scaling Group would be needed to replace failed instances automatically.
 
 ## Part 2: Interview-ready summary
 
@@ -177,6 +316,14 @@ EC2, an Application Load Balancer (ALB), Lambda, and CloudWatch are part of the 
 
 > I created an S3 bucket for claim documents and added the AWS SDK for Java 2.x. I configured an S3 client bean with the AWS region and `DefaultCredentialsProvider`, rather than hardcoding keys in Java. On my Windows development machine, the provider found the default AWS profile credentials that I had previously configured for the AWS CLI in the shared credentials file. I added upload, list, download, and delete APIs: S3 stores the file bytes, while RDS stores each document's S3 bucket/key and its claim relationship.
 
+### Phase 4 — 30-second EC2 deployment pitch
+
+> I deployed the Spring Boot JAR to Amazon Linux 2023 on EC2 and attached an IAM instance role so the AWS SDK could access S3 using temporary credentials. I restricted RDS MySQL ingress to the EC2 security group and ran the application with the RDS profile. I verified the deployed API with Postman, including its RDS-backed workflows and S3 document operations.
+
+### Phase 5 — 30-second ALB pitch
+
+> I placed an internet-facing Application Load Balancer across two Availability Zones in front of my EC2 application. Its port 80 listener forwards to a target group on port 8080, and the health check uses a working Spring Boot endpoint. I chained security groups so only the ALB can reach the application port and only EC2 can reach RDS. When the target was initially unused, I enabled its Availability Zone on the ALB; when it was unhealthy, I restarted the application and corrected the health-check path. I then verified the API through the ALB DNS endpoint. For production scaling, I would add an Auto Scaling Group and multiple healthy targets.
+
 ### Interview flow
 
 **Phase 1 — setup → persistence → API → verification:** Spring Boot project with Java 17 and Maven → local MySQL, JPA entities, relationships, and repositories → record DTOs, transactional services, REST controllers, and exception handling → Postman requests and MySQL Workbench checks.
@@ -184,5 +331,9 @@ EC2, an Application Load Balancer (ALB), Lambda, and CloudWatch are part of the 
 **Phase 2 — provision → secure → configure → verify:** RDS MySQL instance → security-group ingress restricted to my IP for local testing → Spring `rds` profile with environment-based configuration → Postman API requests → verify schema and records in MySQL Workbench.
 
 **Phase 3 — bucket → credentials → object + metadata → document APIs:** Create S3 bucket → add SDK and region-configured S3 client with default credentials provider → upload file bytes to S3 and save object metadata/claim association in RDS → list, download, and delete through REST endpoints.
+
+**Phase 4 — role → network → deploy → verify:** Attach least-privilege EC2 instance role for S3 → allow EC2-to-RDS traffic by security group → copy and run the JAR on Amazon Linux → exercise the public API with Postman.
+
+**Phase 5 — ALB → target group → health check → verify:** Expose HTTP through an internet-facing ALB → forward to EC2 port `8080` → restrict backend ingress to the ALB security group → verify through the ALB DNS endpoint.
 
 **Why this design:** DTOs keep API contracts separate from database entities; repositories reduce persistence boilerplate; service-layer checks enforce domain rules; transactions protect database operations; and end-to-end testing confirms the request reaches and persists in MySQL.
